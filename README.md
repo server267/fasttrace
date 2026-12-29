@@ -79,4 +79,4 @@ python3 "$release/test.py" /data/PHerc0343.zarr/0 /data/axis.json
 
 ## Licence and data
 
-The [MIT licence](LICENSE) covers our code and the patches. Keep the [HerculeX MIT notice](LICENSE-HerculeX) with the patches. The pictures are derived from [Vesuvius Challenge open data](https://scrollprize.org/data) and are CC BY-NC 4.0; source paths and the dataset citation are in [LICENSE](LICENSE).
+The [MIT licence](LICENSE) covers our code and the patches. Keep the [HerculeX MIT notice](LICENSE-HerculeX) with the patches. The pictures are derived from [Vesuvius Challenge open data](https://scrollprize.org/data) and are CC BY-NC 4.0; source paths and the dataset citation are in [NOTICE](NOTICE).
