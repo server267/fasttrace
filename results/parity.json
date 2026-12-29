@@ -1,0 +1,15 @@
+{
+  "errors": [],
+  "max_node_error": 0.0,
+  "min_correlation": 0.9999999084304179,
+  "faces": 10,
+  "strips": {
+    "reference": 183,
+    "candidate": 183
+  },
+  "v3": {
+    "reference": 10,
+    "candidate": 10
+  },
+  "passed": true
+}

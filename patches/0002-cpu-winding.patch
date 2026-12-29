@@ -1,0 +1,473 @@
+diff --git a/unroll/trace.c b/unroll/trace.c
+--- a/unroll/trace.c
++++ b/unroll/trace.c
+@@ -2520,6 +2520,7 @@
+     int64_t nsolve, mterms;
+     const int32_t *tp, *tq, *tk;
+     int32_t *up, *down, *windings;
++    int64_t *energy;
+     int failed;
+ } DrawJob;
+ 
+@@ -2530,6 +2531,8 @@
+         j->up + d * j->mterms, j->down + d * j->mterms, j->windings + d * j->nsolve, 8, dlog);
+     if (result < 0)
+         __atomic_store_n(&j->failed, 1, __ATOMIC_RELAXED);
++    else
++        j->energy[d] = dlog[2];
+ }
+ 
+ static struct {
+@@ -3689,7 +3692,8 @@
+         printf("trace: anchor terms met %lld/%lld\n", (long long)anchor_met, (long long)anchor_tot);
+     fflush(stdout);
+ 
+-    int draws = 8;
++    enum { draws = 8 };
++    int64_t draw_energy[draws] = {0};
+     if (draw_jobs > draws)
+         draw_jobs = draws;
+     int32_t *votes = calloc((size_t)(mterms ? mterms : 1), sizeof(int32_t));
+@@ -3715,6 +3719,7 @@
+             .windings = dw};
+         for (int d = 0; d < draws && npatches > 1 && mterms > 0; d += draw_jobs) {
+             int batch = draws - d < draw_jobs ? draws - d : draw_jobs;
++            draw.energy = draw_energy + d;
+             for (int b = 0; b < batch; b++) {
+                 int32_t *bup = dup + (size_t)b * mterms, *bdn = ddn + (size_t)b * mterms;
+                 memcpy(dw + (size_t)b * nsolve, pw, (size_t)nsolve * sizeof(int32_t));
+@@ -4228,6 +4233,10 @@
+             printf("trace timing: %s %.2f\n", stage_log[i].name, stage_log[i].seconds);
+         if (draw_jobs)
+             printf("trace timing: draw_jobs %d\n", draw_jobs);
++        /* Report after joining the batches, in the order of the RNG stream. */
++        if (draw_jobs && npatches > 1 && mterms > 0)
++            for (int d = 0; d < draws; d++)
++                printf("trace: draw %d energy=%lld\n", d + 1, (long long)draw_energy[d]);
+ #ifdef HX_TRACE_DEVICE
+         printf("trace timing: cuda_crest_tiles %lld\n", (long long)cuda_stats.tiles);
+         printf("trace timing: cuda_tile_edges %.2f\n", tile_edge_seconds);
+diff --git a/unroll/winding/level_fast.h b/unroll/winding/level_fast.h
+new file mode 100644
+--- /dev/null
++++ b/unroll/winding/level_fast.h
+@@ -0,0 +1,401 @@
++/* Private to level_solver.c. For r = x[q] - x[p] - k, choose a slope phi
++ * in [-dn, up], fixed to the relevant endpoint when r != 0. Maintain
++ * excess = outgoing phi - incoming phi. A zero excess at every node
++ * proves optimality: the linear lower bounds then sum to a constant
++ * attained by x. Keep the slopes between cuts, including on warm starts
++ * within a solve. A reweighted draw starts with x and fresh slopes. */
++
++/* A pair of arcs has capacity only at a kink. On p->q the residual
++ * capacity is down+phi, on q->p it is up-phi. Pushing from u to v
++ * transfers positive imbalance at u to v. */
++typedef struct {
++    int32_t head, rev, term;
++    uint32_t cap;
++} WindArc;
++
++typedef struct {
++    int32_t first, label;
++    int64_t excess;
++    int64_t value;
++    int32_t pos, side;
++} WindNode;
++
++typedef struct {
++    WindNode *v;
++    WindArc *a;
++    int32_t *members, *queue, *freq;
++    int32_t n, src, dst;
++} Wind;
++
++/* Exact distances to a deficit in the tight residual graph. */
++static int wind_distances(Wind *g) {
++    WindNode *v = g->v;
++    WindArc *a = g->a;
++    int32_t n = g->n, *q = g->queue, end = 0, top = 0;
++    for (int i = 0; i < n; i++) {
++        v[i].label = n;
++        if (v[i].excess < 0) {
++            v[i].label = 0;
++            q[end++] = i;
++        }
++    }
++    for (int j = 0; j < end; j++) {
++        int u = q[j], h = v[u].label + 1;
++        for (int e = v[u].first; e < v[u + 1].first; e++) {
++            int w = a[e].head;
++            if (v[w].label == n && a[a[e].rev].cap) {
++                v[w].label = h;
++                top = h;
++                q[end++] = w;
++            }
++        }
++    }
++    return top;
++}
++
++/* FIFO push/relabel with a gap heuristic. Queue only transitions from
++ * non-positive to positive excess. */
++static void wind_discharge(Wind *g) {
++    WindNode *v = g->v;
++    WindArc *a = g->a;
++    int32_t n = g->n, *q = g->queue, *freq = g->freq;
++    for (;;) {
++        int top = wind_distances(g);
++        int head = 0, tail = 0;
++        memset(freq, 0, (top + 1) * sizeof(*freq));
++        for (int u = 0; u < n; u++) {
++            int h = v[u].label;
++            if (h < n) {
++                freq[h]++;
++                if (v[u].excess > 0)
++                    q[tail++] = u;
++            }
++        }
++        int64_t budget = n;
++        while (head != tail && budget > 0) {
++            int u = q[head++];
++            if (head > n)
++                head = 0;
++            int h = v[u].label;
++            int64_t left = v[u].excess;
++            while (h < n) {
++                int best = n;
++                for (int e = v[u].first; e < v[u + 1].first; e++) {
++                    if (!a[e].cap)
++                        continue;
++                    int w = a[e].head;
++                    int height = v[w].label;
++                    if (height < h) {
++                        uint32_t d = a[e].cap < left ? a[e].cap : (uint32_t)left;
++                        a[e].cap -= d;
++                        a[a[e].rev].cap += d;
++                        int64_t before = v[w].excess;
++                        v[w].excess = before + d;
++                        if (before <= 0 && before + d > 0) {
++                            q[tail++] = w;
++                            if (tail > n)
++                                tail = 0;
++                        }
++                        left -= d;
++                        if (!left)
++                            break;
++                    } else if (height < best)
++                        best = height;
++                }
++                if (!left)
++                    break;
++                budget--;
++                if (--freq[h] == 0) {
++                    /* No vertex remains at h after this relabel.
++                     * Only CURRENT higher labels are cut off. A later
++                     * relabel from below may fill the gap again. */
++                    v[u].label = n;
++                    if (h < top) {
++                        for (int i = 0; i < n; i++)
++                            if (v[i].label > h)
++                                v[i].label = n;
++                    }
++                    top = h - 1;
++                    break;
++                }
++                h = best < n ? best + 1 : n;
++                v[u].label = h;
++                if (h >= n)
++                    break;
++                if (h > top) {
++                    top = h;
++                    freq[h] = 0;
++                }
++                freq[h]++;
++            }
++            v[u].excess = left;
++        }
++        if (head == tail)
++            break;
++    }
++}
++
++/* Grow both extremal cuts. As soon as one side is exhausted
++ * and is no larger than the other, we have the smaller cut. */
++static void wind_mark_sides(Wind *g) {
++    WindNode *v = g->v;
++    WindArc *a = g->a;
++    int32_t n = g->n, *list = g->members, l = 0, r = n;
++    for (int i = 0; i < n; i++) {
++        v[i].side = 0;
++        if (v[i].excess > 0) {
++            list[l++] = i;
++            v[i].side = 1;
++        } else if (v[i].excess < 0) {
++            list[--r] = i;
++            v[i].side = -1;
++        }
++    }
++    int start = 0, end = n;
++    for (;;) {
++        int side = l <= n - r ? 1 : -1;
++        if (side > 0 ? start == l : end == r)
++            break;
++        int u = side > 0 ? list[start++] : list[--end];
++        for (int e = v[u].first; e < v[u + 1].first; e++) {
++            int w = a[e].head;
++            if (!v[w].side && a[side > 0 ? e : a[e].rev].cap) {
++                v[w].side = side;
++                if (side > 0)
++                    list[l++] = w;
++                else
++                    list[--r] = w;
++            }
++        }
++    }
++    g->src = l;
++    g->dst = n - r;
++}
++
++/* No augmenting path remains. Move the smaller extremal cut to
++ * its next kink, preserving all internal flow.
++ * Only crossing arcs can open new paths. */
++static int64_t wind_move_cut(Wind *g, const int32_t *p, const int32_t *k,
++                        const int32_t *up, const int32_t *dn) {
++    WindNode *v = g->v;
++    WindArc *a = g->a;
++    int side = g->dst < g->src ? -1 : 1;
++    int size = side > 0 ? g->src : g->dst;
++    int32_t *list = g->members + (side > 0 ? 0 : g->n - size);
++    int64_t jump = INT64_MAX;
++    for (int i = 0; i < size && jump > 1; i++) {
++        int u = list[i];
++        for (int e = v[u].first; e < v[u + 1].first; e++) {
++            int w = a[e].head;
++            if (v[w].side == side)
++                continue;
++            int t = a[e].term;
++            int64_t slack = side * (v[w].value - v[u].value -
++                                     (p[t] == u ? (int64_t)k[t] : -(int64_t)k[t]));
++            if (slack > 0 && slack < jump)
++                jump = slack;
++        }
++    }
++    if (jump == INT64_MAX || !size)
++        return -1;
++    for (int i = 0; i < size; i++) {
++        int u = list[i];
++        v[u].value += side * jump;
++        for (int e = v[u].first; e < v[u + 1].first; e++) {
++            int w = a[e].head;
++            if (v[w].side == side)
++                continue;
++            int t = a[e].term;
++            int f = side > 0 ? e : a[e].rev;
++            a[a[f].rev].cap = 0;
++            if (v[w].value - v[u].value == (p[t] == u ? (int64_t)k[t] : -(int64_t)k[t]))
++                a[f].cap = (uint32_t)up[t] + (uint32_t)dn[t];
++        }
++    }
++    return jump > INT64_MAX / size ? INT64_MAX : size * jump;
++}
++
++/* Check the subgradient certificate from scratch, independent of the
++ * bookkeeping used by wind_discharge(). */
++static int wind_proven(Wind *g, int64_t m, const int32_t *p, const int32_t *q,
++                       const int32_t *k, const int32_t *up, const int32_t *dn,
++                       int64_t *energy) {
++    WindNode *v = g->v;
++    WindArc *a = g->a;
++    int64_t total = 0;
++    /* The optimum is translation invariant. Shift only when necessary
++     * to fit the API, e.g. for an input already at an int32 endpoint. */
++    int64_t lo = INT32_MAX, hi = INT32_MIN;
++    for (int i = 0; i < g->n; i++) {
++        if (v[i].value < lo)
++            lo = v[i].value;
++        if (v[i].value > hi)
++            hi = v[i].value;
++    }
++    int64_t shift = lo < INT32_MIN ? INT32_MIN - lo : hi > INT32_MAX ? INT32_MAX - hi : 0;
++    for (int i = 0; i < g->n; i++) {
++        v[i].value += shift;
++        if (v[i].value < INT32_MIN || v[i].value > INT32_MAX)
++            return 0;
++        v[i].excess = 0;
++        v[i].pos = v[i].first;
++    }
++    for (int t = 0; t < m; t++) {
++        int u = p[t], w = q[t];
++        int e = v[u].pos++, f = v[w].pos++;
++        int64_t r = v[w].value - v[u].value - k[t];
++        int64_t phi = r > 0 ? up[t] : -(int64_t)dn[t];
++        if (!r) {
++            if ((int64_t)a[e].cap + a[f].cap != (int64_t)up[t] + dn[t])
++                return 0;
++            phi = (int64_t)a[e].cap - dn[t];
++        }
++        v[u].excess += phi;
++        v[w].excess -= phi;
++        if (r && (phi > 0 ? phi : -phi) > (INT64_MAX - total) / (r > 0 ? r : -r))
++            return 0;
++        total += r * phi;
++    }
++    for (int i = 0; i < g->n; i++)
++        if (v[i].excess)
++            return 0;
++    *energy = total;
++    return 1;
++}
++
++/* Offsets on a maximum spanning forest give a first estimate of the
++ * long-range winding. At a union, value is the offset to the parent.
++ * Collapse all paths before using value as an absolute winding. */
++static int wind_root(WindNode *v, int u) {
++    int w = u;
++    int64_t d = 0;
++    while (v[w].pos != w) {
++        d += v[w].value;
++        w = v[w].pos;
++    }
++    while (u != w) {
++        int next = v[u].pos;
++        int64_t step = v[u].value;
++        v[u].pos = w;
++        v[u].value = d;
++        d -= step;
++        u = next;
++    }
++    return w;
++}
++
++static void wind_forest(Wind *g, int m, const int32_t *p, const int32_t *q, const int32_t *k,
++                   const int32_t *up, const int32_t *dn) {
++    WindNode *v = g->v;
++    /* Stable bucket order by the larger penalty, capped at 4095.
++     * Reuse arc storage as links until adjacency is constructed. */
++    int32_t bucket[4096];
++    for (int i = 0; i < 4096; i++)
++        bucket[i] = -1;
++    for (int t = m - 1; t >= 0; t--) {
++        int key = up[t] > dn[t] ? up[t] : dn[t];
++        if (key > 4095)
++            key = 4095;
++        g->a[t].head = bucket[key];
++        bucket[key] = t;
++    }
++    for (int i = 0; i < g->n; i++)
++        v[i].pos = i;
++    for (int b = 4095; b >= 1; b--)
++        for (int t = bucket[b]; t >= 0; t = g->a[t].head) {
++            int u = wind_root(v, p[t]), w = wind_root(v, q[t]);
++            if (u == w)
++                continue;
++            int64_t d = v[p[t]].value + k[t] - v[q[t]].value;
++            if (v[u].label < v[w].label) {
++                v[u].pos = w;
++                v[u].value = -d;
++            } else {
++                v[w].pos = u;
++                v[w].value = d;
++                if (v[u].label == v[w].label)
++                    v[u].label++;
++            }
++        }
++    for (int i = 0; i < g->n; i++)
++        wind_root(v, i);
++}
++
++static int64_t wind_minimize(int64_t count, int64_t terms, const int32_t *p, const int32_t *q,
++    const int32_t *k, const int32_t *up, const int32_t *dn, int32_t *x, int32_t first_step,
++    int64_t *log) {
++    if (count < 0 || count >= INT32_MAX || terms < 0 || terms > INT32_MAX / 2)
++        return -1;
++    Wind graph = {0}, *g = &graph;
++    int n = (int)count;
++    g->n = n;
++
++    WindNode *v = g->v = calloc(count + 1, sizeof(*v));
++    WindArc *a = g->a = malloc((2 * terms + 1) * sizeof(*a));
++    g->members = malloc((count + 1) * sizeof(int32_t));
++    g->freq = malloc((count + 1) * sizeof(int32_t));
++    g->queue = malloc((count + 1) * sizeof(int32_t));
++    int64_t cuts = -1, moved = 0;
++    if (!v || !a || !g->members || !g->freq || !g->queue)
++        goto done;
++    /* first_step is a hint. Preserve draw starts and general offsets. */
++    int cold = first_step >= 32;
++    for (int t = 0; t < terms; t++) {
++        if (p[t] < 0 || p[t] >= n || q[t] < 0 || q[t] >= n || up[t] < 0 || dn[t] < 0)
++            goto done;
++        if (k[t] < -1 || k[t] > 1)
++            cold = 0;
++        v[p[t] + 1].first++;
++        v[q[t] + 1].first++;
++    }
++    for (int i = 0; i < n; i++)
++        if (x[i])
++            cold = 0;
++    if (cold)
++        wind_forest(g, (int)terms, p, q, k, up, dn);
++    for (int i = 0; i < n; i++) {
++        v[i + 1].first += v[i].first;
++        v[i].pos = v[i].first;
++        if (!cold)
++            v[i].value = x[i];
++    }
++    for (int t = 0; t < terms; t++) {
++        int u = p[t], w = q[t];
++        int e = v[u].pos++, f = v[w].pos++;
++        int64_t r = v[w].value - v[u].value - k[t];
++        int64_t phi = r > 0 ? up[t] : r < 0 ? -(int64_t)dn[t] : 0;
++        v[u].excess += phi;
++        v[w].excess -= phi;
++        a[e] = (WindArc){w, f, t, r ? 0 : dn[t]};
++        a[f] = (WindArc){u, e, t, r ? 0 : up[t]};
++    }
++    cuts = 0;
++    for (;;) {
++        wind_discharge(g);
++        wind_mark_sides(g);
++        cuts++;
++        if (!g->src && !g->dst)
++            break;
++        int64_t delta = wind_move_cut(g, p, k, up, dn);
++        if (delta <= 0) {
++            cuts = -2;
++            goto done;
++        }
++        moved = delta > INT64_MAX - moved ? INT64_MAX : moved + delta;
++    }
++    if (!wind_proven(g, terms, p, q, k, up, dn, log + 2)) {
++        cuts = -2;
++        goto done;
++    }
++    for (int i = 0; i < n; i++)
++        x[i] = (int32_t)v[i].value;
++    log[0] = cuts;
++    log[1] = moved;
++done:
++    free(g->freq);
++    free(g->queue);
++    free(g->members);
++    free(a);
++    free(v);
++    return cuts;
++}
+diff --git a/unroll/winding/level_solver.c b/unroll/winding/level_solver.c
+--- a/unroll/winding/level_solver.c
++++ b/unroll/winding/level_solver.c
+@@ -584,9 +584,14 @@
+     return -1;
+ }
+ 
++#include "level_fast.h"
++
+ int64_t hx_level_minimize(int64_t count, int64_t terms, const int32_t *p, const int32_t *q,
+     const int32_t *k, const int32_t *up, const int32_t *dn, int32_t *x, int32_t first_step,
+     int64_t *log) {
++    if (!getenv("HX_SLOW_SOLVER"))
++        return wind_minimize(count, terms, p, q, k, up, dn, x, first_step, log);
++
+     Shape s;
+     if (shape_open(&s, count, terms, p, q, NULL, NULL))
+         return -1;

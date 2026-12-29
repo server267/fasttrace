@@ -1,0 +1,74 @@
+{
+  "voxel_um": 9.362,
+  "voxels_per_pixel": 4,
+  "in_slab": {
+    "bounds": [
+      8320,
+      9088,
+      2096,
+      5248,
+      624,
+      6048
+    ],
+    "z_start": 8320,
+    "z_stop_exclusive": 9088,
+    "public_pixels": 291946,
+    "public_area_cm2": 4.094112625219841,
+    "matched_pixels": 224254,
+    "matched_area_cm2": 3.1448320328281607,
+    "matched_share": 0.7681352030855021
+  },
+  "pixels": 224260,
+  "area_cm2": 3.144916173990401,
+  "strips": 3,
+  "strip_files": [
+    {
+      "file": "strip-0057.npz",
+      "face": "f",
+      "matched_pixels": 69990
+    },
+    {
+      "file": "strip-0064.npz",
+      "face": "f",
+      "matched_pixels": 96727
+    },
+    {
+      "file": "strip-0095.npz",
+      "face": "f",
+      "matched_pixels": 57543
+    }
+  ],
+  "limit_voxels": 3.0,
+  "median_label": "Median distance of matched pixels, limit 3 voxels",
+  "median_voxels": 1.9781018998463793,
+  "statistics_scope": "All matched pixels, including any beyond the slab boundary",
+  "strip_ink_share": 0.12309373049139392,
+  "scroll": "PHerc0211",
+  "scan": "20250821151803",
+  "segment": "20261028201525-crop1711-lines123-v9",
+  "f": {
+    "correlation": 0.8138823815388623,
+    "share": 0.11645411575849461
+  },
+  "r": {
+    "correlation": -0.01625054671521829,
+    "share": 0.07811022919825203
+  },
+  "displayed": "f",
+  "correlation": 0.8138823815388623,
+  "public_ink_share": 0.11645411575849461,
+  "other_face_correlation": -0.01625054671521829,
+  "ct_display_limits": [
+    45.0,
+    163.0
+  ],
+  "context": {
+    "xy": "PHerc0211-xy.jpg",
+    "strip": "PHerc0211-strip.jpg",
+    "strip_source": "strip-0064.npz",
+    "z": 8674,
+    "x0": 3638,
+    "y0": 3371,
+    "side_voxels": 512
+  }
+}

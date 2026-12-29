@@ -1,0 +1,51 @@
+FastTrace code and patches
+
+The MIT licence below covers the authors' code and patches only. The
+original HerculeX MIT notice is reproduced in LICENSE-HerculeX. Keep
+both notices with the patched software.
+
+Data and picture licence
+
+The pictures are adaptations of Vesuvius Challenge open data. The
+cross-sections show CT slices with coloured sheet traces. The reading
+panels use flattened CT and Reader V3 scores from FastTrace strips
+and the three published segments listed below, aligned and cropped
+to compare the same locations. The pictures are distributed under
+Creative Commons Attribution-NonCommercial 4.0 (CC BY-NC 4.0).
+Source data carry those terms unless an individual asset states otherwise.
+
+https://creativecommons.org/licenses/by-nc/4.0/
+https://scrollprize.org/data
+s3://vesuvius-challenge-open-data/
+
+Published segment paths relative to that bucket
+
+PHerc0343/segments/20261007213123-concat_w047-w048_R5B2_z9500-11000/
+PHerc0306B/segments/20261028110559-w074own_touchup_V5Rc/
+PHerc0211/segments/20261028201525-crop1711-lines123-v9/
+
+Dataset citation requested by the provider
+
+Giorgio Angelotti, Stephen Parsons, Sean Johnson, Elian Rafael Dal Prà, Johannes Rudolph, Paul Tafforeau, Alessandro Mirone, Paul Henderson, Hendrik Schilling, Forrest McDonald, David Josey, Youssef Nader, C. Seth Parker, W. Brent Seales. Vesuvius Challenge - CT Scans of Herculaneum Papyri . Vesuvius Challenge.
+
+MIT License
+
+Copyright (c) 2026 the authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

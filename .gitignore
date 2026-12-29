@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+.cache/
+cache/
+models/
+runs/
+*.so
+.DS_Store

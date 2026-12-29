@@ -1,0 +1,704 @@
+diff --git a/unroll/trace_crest.h b/unroll/trace_crest.h
+new file mode 100644
+--- /dev/null
++++ b/unroll/trace_crest.h
+@@ -0,0 +1,667 @@
++/* Private to trace.c. Run whole tiles independently, with one set of scratch
++ * buffers per worker. Row passes use contiguous data so the compiler can
++ * vectorize the blur, tensor products and eigensolve. Only interpolate normals
++ * at candidate crests. Count points into cells before sorting by depth. */
++
++typedef struct {
++    float x, y, z, nx, ny, nz, score;
++} CrestSample;
++
++typedef struct {
++    float d;
++    int32_t i;
++} CrestDepth;
++
++typedef struct {
++    float *full[3], *half[10], *htmp, *row;
++    size_t nfull, nhalf, nrow;
++    CrestSample *pts;
++    int32_t *cell, *order, *first;
++    int64_t cap, ncell;
++    CrestDepth *dep;
++    int64_t ndep;
++} CrestScratch;
++
++typedef struct {
++    Surfel *s;
++    int64_t n, cap, crest;
++    int run;
++} CrestTileResult;
++
++static int crest_kernel(float sigma, float *k) {
++    int r = (int)ceilf(3.0f * sigma);
++    if (r < 1)
++        r = 1;
++    double sum = 0;
++    for (int i = -r; i <= r; i++)
++        sum += exp(-0.5 * (double)(i * i) / ((double)sigma * sigma));
++    for (int i = 0; i <= r; i++)
++        k[i] = (float)(exp(-0.5 * (double)(i * i) / ((double)sigma * sigma)) / sum);
++    return r;
++}
++
++static inline void crest_blend(float *restrict o, const float *restrict a, const float *restrict b,
++    const float *restrict c, float w0, float w, int n, int start) {
++    if (start)
++        for (int i = 0; i < n; i++)
++            o[i] = w0 * a[i] + w * (b[i] + c[i]);
++    else
++        for (int i = 0; i < n; i++)
++            o[i] += w * (b[i] + c[i]);
++}
++
++/* separable Gaussian with repeated edges; the result ends up in *v (buffers are swapped) */
++static void crest_blur(float **v, float **t, int Z, int Y, int X, float sigma, float *pad) {
++    float k[40];
++    int r = crest_kernel(sigma, k);
++    size_t pl = (size_t)Y * X;
++    float *a = *v, *b = *t;
++    for (int z = 0; z < Z; z++) {
++        for (int y = 0; y < Y; y++) {
++            const float *s = a + z * pl + (size_t)y * X;
++            float *o = b + z * pl + (size_t)y * X, *p = pad + r;
++            for (int i = 0; i < r; i++) {
++                pad[i] = s[0];
++                p[X + i] = s[X - 1];
++            }
++            memcpy(p, s, (size_t)X * sizeof(float));
++            for (int d = 1; d <= r; d++)
++                crest_blend(o, p, p - d, p + d, k[0], k[d], X, d == 1);
++        }
++        for (int y = 0; y < Y; y++) {
++            float *o = a + z * pl + (size_t)y * X;
++            const float *c = b + z * pl;
++            for (int d = 1; d <= r; d++)
++                crest_blend(o, c + (size_t)y * X, c + (size_t)clampi(y - d, 0, Y - 1) * X,
++                    c + (size_t)clampi(y + d, 0, Y - 1) * X, k[0], k[d], X, d == 1);
++        }
++    }
++    for (int z = 0; z < Z; z++)
++        for (int y = 0; y < Y; y++) {
++            size_t at = (size_t)y * X;
++            float *o = b + z * pl + at;
++            for (int d = 1; d <= r; d++)
++                crest_blend(o, a + z * pl + at, a + clampi(z - d, 0, Z - 1) * pl + at,
++                    a + clampi(z + d, 0, Z - 1) * pl + at, k[0], k[d], X, d == 1);
++        }
++    *v = b;
++    *t = a;
++}
++
++/* adds one row of gradient products to seven separate sums */
++static void crest_add_row(const float *c, const float *yp, const float *ym, const float *zp,
++    const float *zm, float sy, float sz, int X, float *sums) {
++    /* The extra column is zero for an unpaired final x sample. Use the
++     * eighth row for gx so all seven accumulations are branch-free. */
++    size_t width = X + 1;
++    float *xx = sums, *yy = xx + width, *zz = yy + width;
++    float *xy = zz + width, *xz = xy + width, *yz = xz + width;
++    float *score = yz + width, *gx = score + width;
++    gx[0] = c[1] - c[0];
++    gx[X - 1] = c[X - 1] - c[X - 2];
++    for (int x = 1; x < X - 1; x++)
++        gx[x] = (c[x + 1] - c[x - 1]) * .5f;
++#ifdef _OPENMP
++#pragma omp simd
++#endif
++    for (int x = 0; x < X; x++) {
++        float gy = (yp[x] - ym[x]) * sy;
++        float gz = (zp[x] - zm[x]) * sz;
++        xx[x] += gx[x] * gx[x];
++        yy[x] += gy * gy;
++        zz[x] += gz * gz;
++        xy[x] += gx[x] * gy;
++        xz[x] += gx[x] * gz;
++        yz[x] += gy * gz;
++        score[x] += c[x];
++    }
++}
++
++/* gradient products of the smoothed surface, averaged over 2 x 2 x 2 voxels (X >= 3) */
++static void crest_half_tensor(const float *s, int Z, int Y, int X, float *const h[7], float *R) {
++    int hZ = (Z + 1) / 2, hY = (Y + 1) / 2, hX = (X + 1) / 2, W = X + 1;
++    size_t pl = (size_t)Y * X, hp = (size_t)hY * hX;
++    for (int hz = 0; hz < hZ; hz++)
++        for (int hy = 0; hy < hY; hy++) {
++            memset(R, 0, (size_t)7 * W * sizeof(float));
++            int rows = 0;
++            for (int z = 2 * hz; z < 2 * hz + 2 && z < Z; z++)
++                for (int y = 2 * hy; y < 2 * hy + 2 && y < Y; y++, rows++) {
++                    const float *c = s + z * pl + (size_t)y * X;
++                    float sy = y > 0 && y + 1 < Y ? .5f : 1.f;
++                    float sz = z > 0 && z + 1 < Z ? .5f : 1.f;
++                    crest_add_row(c, y + 1 < Y ? c + X : c, y > 0 ? c - X : c,
++                        z + 1 < Z ? c + pl : c, z > 0 ? c - pl : c, sy, sz, X, R);
++                }
++            float inv = 1.f / (2 * rows);
++            for (int k = 0; k < 7; k++) {
++                const float *r = R + (size_t)k * W;
++                float *o = h[k] + hz * hp + (size_t)hy * hX;
++                for (int x = 0; x < hX; x++)
++                    o[x] = (r[2 * x] + r[2 * x + 1]) * inv;
++                if (X & 1)
++                    o[hX - 1] *= 2.f;
++            }
++        }
++}
++
++/* unit main axis of each tensor, turned away from the scroll centre */
++static void crest_axes(float *const h[6], float *restrict nx, float *restrict ny,
++    float *restrict nz, int n, float rx0, float ry, float *restrict unsure) {
++    const float *restrict xx = h[0], *restrict yy = h[1], *restrict zz = h[2], *restrict xy = h[3],
++                          *restrict xz = h[4], *restrict yz = h[5];
++#ifdef _OPENMP
++#pragma omp simd
++#endif
++    for (int i = 0; i < n; i++) {
++        float a = xx[i], b = yy[i], c = zz[i], d = xy[i], e = xz[i], f = yz[i], tr = a + b + c,
++              s = 1.f / (tr + 1e-30f);
++        a *= s;
++        b *= s;
++        c *= s;
++        d *= s;
++        e *= s;
++        f *= s;
++        /* Normalize by the trace after each square. The dominant eigenspace
++         * of the resulting 128th power is the same as the original's. */
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC unroll 7
++#endif
++        for (int step = 0; step < 7; step++) {
++            float xx2 = a * a + d * d + e * e;
++            float yy2 = d * d + b * b + f * f;
++            float zz2 = e * e + f * f + c * c;
++            float xy2 = a * d + d * b + e * f;
++            float xz2 = a * e + d * f + e * c;
++            float yz2 = d * e + b * f + f * c;
++            float inv = 1.f / (xx2 + yy2 + zz2 + 1e-30f);
++            a = xx2 * inv;
++            b = yy2 * inv;
++            c = zz2 * inv;
++            d = xy2 * inv;
++            e = xz2 * inv;
++            f = yz2 * inv;
++        }
++        /* Use the column of the largest diagonal entry. */
++        int m0 = a >= b && a >= c;
++        int m1 = !m0 && b >= c;
++        float x = m0 ? a : m1 ? d : e, y = m0 ? d : m1 ? b : f, z = m0 ? e : m1 ? f : c;
++        float l = 1.f / sqrtf(x * x + y * y + z * z + 1e-30f);
++        int none = tr < 1e-18f;
++        x = none ? 1.f : x * l;
++        y = none ? 0.f : y * l;
++        z = none ? 0.f : z * l;
++        float g = x * (rx0 + 2.f * i) + y * ry < 0.f ? -1.f : 1.f;
++        nx[i] = g * x;
++        ny[i] = g * y;
++        nz[i] = g * z;
++        /* a clear main axis leaves a matrix of rank one, whose 2 x 2 minors vanish */
++        unsure[i] = none ? 0.f : (a * b - d * d) + (a * c - e * e) + (b * c - f * f);
++    }
++    for (int i = 0; i < n; i++)
++        if (unsure[i] > 1e-5f) {
++            float v[3];
++            jacobi3_top(xx[i], yy[i], zz[i], xy[i], xz[i], yz[i], v);
++            float g = v[0] * (rx0 + 2.f * i) + v[1] * ry < 0.f ? -1.f : 1.f;
++            nx[i] = g * v[0];
++            ny[i] = g * v[1];
++            nz[i] = g * v[2];
++        }
++}
++
++static inline float crest_tri(const float *v, int Z, int Y, int X, float z, float y, float x) {
++    z = z < 0 ? 0 : z > Z - 1.0001f ? Z - 1.0001f : z;
++    y = y < 0 ? 0 : y > Y - 1.0001f ? Y - 1.0001f : y;
++    x = x < 0 ? 0 : x > X - 1.0001f ? X - 1.0001f : x;
++    int i = (int)z, j = (int)y, k = (int)x;
++    float a = z - i, b = y - j, c = x - k;
++    const float *p = v + ((size_t)i * Y + j) * X + k, *q = p + (size_t)Y * X;
++    float p0 = p[0] + (p[1] - p[0]) * c, p1 = p[X] + (p[X + 1] - p[X]) * c,
++          q0 = q[0] + (q[1] - q[0]) * c, q1 = q[X] + (q[X + 1] - q[X]) * c;
++    float r = p0 + (p1 - p0) * b, t = q0 + (q1 - q0) * b;
++    return r + (t - r) * a;
++}
++
++static inline int crest_up(int i, int n, float *f) { /* half-size position of a full-size sample */
++    float g = .5f * ((float)i - .5f);
++    g = g < 0 ? 0 : g > n - 1.0001f ? n - 1.0001f : g;
++    int k = (int)g;
++    *f = g - k;
++    return k;
++}
++
++static int crest_buffer(float **buf, size_t count) {
++    free(*buf);
++    *buf = aligned_alloc(64, (count * sizeof(float) + 63) / 64 * 64);
++    return *buf == NULL;
++}
++
++/* Blurs exchange whole buffers. Grow all buffers of a given size together. */
++static int crest_grow_work(CrestScratch *w, size_t full, size_t half, size_t row) {
++    if (w->nfull < full) {
++        for (int i = 0; i < 3; i++)
++            if (crest_buffer(&w->full[i], full))
++                return -1;
++        w->nfull = full;
++    }
++    if (w->nhalf < half) {
++        for (int i = 0; i < 10; i++)
++            if (crest_buffer(&w->half[i], half))
++                return -1;
++        if (crest_buffer(&w->htmp, half))
++            return -1;
++        w->nhalf = half;
++    }
++    if (w->nrow < row) {
++        if (crest_buffer(&w->row, row))
++            return -1;
++        w->nrow = row;
++    }
++    return 0;
++}
++
++static int crest_by_depth(const void *a, const void *b) {
++    float x = ((const CrestDepth *)a)->d, y = ((const CrestDepth *)b)->d;
++    return (x > y) - (x < y);
++}
++
++typedef struct {
++    const uint8_t *su8;
++    const int64_t *box;
++    const HxAxisKnot *axis;
++    int64_t axis_count;
++    int Z, Y, X, tile_z, tile_yx, pad, stride, GY, GX, min_pts;
++    float s_min, curv_min, gap;
++    int ny, nx, tiles;
++    int64_t next;
++    CrestTileResult *out;
++} CrestJob;
++
++static int crest_bin(CrestScratch *w, CrestTileResult *out, const CrestJob *job, int64_t n,
++    int kz0, int ky0, int kx0, int kz1, int NY, int NX) {
++    const int64_t *box = job->box;
++    const HxAxisKnot *axis = job->axis;
++    int64_t axis_count = job->axis_count;
++    int min_pts = job->min_pts, GY = job->GY, GX = job->GX;
++    float gap = job->gap;
++    out->crest = n;
++    if (!n)
++        return 0;
++    int64_t cells = (int64_t)(kz1 - kz0 + 1) * NY * NX;
++    if (w->ncell < cells + 1) {
++        free(w->first);
++        w->first = malloc((cells + 1) * sizeof(int32_t));
++        w->ncell = w->first ? cells + 1 : 0;
++        if (!w->first)
++            return -1;
++    }
++    /* Stable counting sort preserves scan order within each cell. */
++    int32_t *first = w->first;
++    memset(first, 0, (cells + 1) * sizeof(int32_t));
++    for (int64_t i = 0; i < n; i++)
++        first[w->cell[i] + 1]++;
++    for (int64_t c = 0; c < cells; c++)
++        first[c + 1] += first[c];
++    /* first[c + 1] walks back to the start of cell c. */
++    for (int64_t i = n - 1; i >= 0; i--)
++        w->order[--first[w->cell[i] + 1]] = (int32_t)i;
++    for (int64_t c = 0; c < cells; c++) {
++        int64_t a = first[c + 1], b = c + 2 <= cells ? first[c + 2] : n, m = b - a;
++        if (m < min_pts)
++            continue;
++        if (w->ndep < m) {
++            free(w->dep);
++            w->dep = malloc(2 * m * sizeof(CrestDepth));
++            w->ndep = w->dep ? 2 * m : 0;
++            if (!w->dep)
++                return -1;
++        }
++        const int32_t *order = w->order + a;
++        const CrestSample *samples = w->pts, *ref = samples + order[0];
++        double mx = 0, my = 0, mz = 0;
++        for (int64_t i = 0; i < m; i++) {
++            const CrestSample *p = samples + order[i];
++            double g = (p->nx * ref->nx + p->ny * ref->ny + p->nz * ref->nz) < 0 ? -1 : 1;
++            mx += g * p->nx;
++            my += g * p->ny;
++            mz += g * p->nz;
++        }
++        double ml = sqrt(mx * mx + my * my + mz * mz) + 1e-9;
++        mx /= ml;
++        my /= ml;
++        mz /= ml;
++        CrestDepth *depth = w->dep;
++        for (int64_t i = 0; i < m; i++) {
++            const CrestSample *p = samples + order[i];
++            depth[i] = (CrestDepth){(float)(p->x * mx + p->y * my + p->z * mz), order[i]};
++        }
++        /* Insertion sort avoids comparator callbacks in the common small cells. */
++        if (m > 96)
++            qsort(depth, m, sizeof(*depth), crest_by_depth);
++        else
++            for (int64_t i = 1; i < m; i++) {
++                CrestDepth t = depth[i];
++                int64_t j = i;
++                for (; j > 0 && depth[j - 1].d > t.d; j--)
++                    depth[j] = depth[j - 1];
++                depth[j] = t;
++            }
++        int cz = kz0 + (int)(c / ((int64_t)NY * NX));
++        int cy = ky0 + (int)(c / NX % NY), cx = kx0 + (int)(c % NX);
++        for (int64_t i = 0; i < m;) {
++            int64_t j = i + 1;
++            while (j < m && depth[j].d - depth[j - 1].d <= gap)
++                j++;
++            if (j - i >= min_pts) {
++                double sx = 0, sy = 0, sz = 0, nx = 0, ny = 0, nz = 0, sc = 0, wt = 0;
++                for (int64_t k = i; k < j; k++) {
++                    const CrestSample *p = samples + depth[k].i;
++                    double v = p->score, g = (p->nx * mx + p->ny * my + p->nz * mz) < 0 ? -v : v;
++                    sx += v * p->x;
++                    sy += v * p->y;
++                    sz += v * p->z;
++                    nx += g * p->nx;
++                    ny += g * p->ny;
++                    nz += g * p->nz;
++                    sc += v;
++                    wt += v;
++                }
++                double nl = sqrt(nx * nx + ny * ny + nz * nz) + 1e-9;
++                double gx = box[4] + sx / wt, gy = box[2] + sy / wt, gz = box[0] + sz / wt, ox, oy;
++                hx_centre_at(axis, axis_count, gz, &ox, &oy);
++                nx /= nl;
++                ny /= nl;
++                nz /= nl;
++                if (nx * (gx - ox) + ny * (gy - oy) < 0) {
++                    nx = -nx;
++                    ny = -ny;
++                    nz = -nz;
++                }
++                if (out->n == out->cap) {
++                    int64_t cap = out->cap ? out->cap * 2 : 4096;
++                    Surfel *q = realloc(out->s, cap * sizeof(Surfel));
++                    if (!q)
++                        return -1;
++                    out->s = q;
++                    out->cap = cap;
++                }
++                out->s[out->n++] = (Surfel){
++                    .x = (float)gx, .y = (float)gy, .z = (float)gz,
++                    .nx = (float)nx, .ny = (float)ny, .nz = (float)nz,
++                    .score = (float)(sc / (j - i)), .cos_w = 1.f, .sin_w = 0.f,
++                    .spacing = 12.f, .theta = (float)atan2(gy - oy, gx - ox),
++                    .cell = (int32_t)(((int64_t)cz * GY + cy) * GX + cx),
++                    .count = (int32_t)(j - i), .patch = -1, .winding = 0};
++            }
++            i = j;
++        }
++    }
++    return 0;
++}
++
++static int crest_tile(CrestScratch *w, CrestTileResult *out, const CrestJob *job, int index) {
++    int Z = job->Z, Y = job->Y, X = job->X, stride = job->stride, pad = job->pad;
++    int za = index / (job->ny * job->nx) * job->tile_z;
++    int ya = index / job->nx % job->ny * job->tile_yx;
++    int xa = index % job->nx * job->tile_yx;
++    int zb = Z - za < job->tile_z ? Z : za + job->tile_z;
++    int yb = Y - ya < job->tile_yx ? Y : ya + job->tile_yx;
++    int xb = X - xa < job->tile_yx ? X : xa + job->tile_yx;
++    const uint8_t *su8 = job->su8;
++    const int64_t *box = job->box;
++    const HxAxisKnot *axis = job->axis;
++    int64_t axis_count = job->axis_count;
++    size_t gpl = (size_t)Y * X;
++    int any = 0;
++    for (int z = za; z < zb && !any; z += 4)
++        for (int y = ya; y < yb && !any; y += 4) {
++            const uint8_t *r = su8 + z * gpl + (size_t)y * X;
++            for (int x = xa; x < xb; x += 4)
++                any |= r[x] >= 24;
++        }
++    if (!any)
++        return 0;
++    out->run = 1;
++    int pz = za > pad ? za - pad : 0;
++    int py = ya > pad ? ya - pad : 0;
++    int px = xa > pad ? xa - pad : 0;
++    int tZ = (Z - zb < pad ? Z : zb + pad) - pz;
++    int tY = (Y - yb < pad ? Y : yb + pad) - py;
++    int tX = (X - xb < pad ? X : xb + pad) - px;
++    int hZ = (tZ + 1) / 2, hY = (tY + 1) / 2, hX = (tX + 1) / 2;
++    size_t pl = (size_t)tY * tX, hp = (size_t)hY * hX;
++    if (tZ < 3 || tY < 3 || tX < 3) /* a crest point needs neighbours on all sides */
++        return 0;
++    if (crest_grow_work(w, tZ * pl + 64, hZ * hp + 64, (size_t)8 * (tX + 80) + 256))
++        return -1;
++    for (int z = 0; z < tZ; z++)
++        for (int y = 0; y < tY; y++) {
++            const uint8_t *restrict r = su8 + (size_t)(pz + z) * gpl + (size_t)(py + y) * X + px;
++            float *restrict o = w->full[0] + z * pl + (size_t)y * tX;
++            for (int x = 0; x < tX; x++) /* same as value / 255 with values under 0.02 set to 0 */
++                o[x] = r[x] < 6 ? 0.f : r[x] * (1.0f / 255.0f);
++        }
++    crest_blur(&w->full[0], &w->full[1], tZ, tY, tX, .85f, w->row);
++    const float *s = w->full[0];
++    crest_half_tensor(s, tZ, tY, tX, w->half, w->row);
++    crest_blur(&w->half[6], &w->htmp, hZ, hY, hX, .9f, w->row);
++    for (int k = 0; k < 6; k++)
++        crest_blur(&w->half[k], &w->htmp, hZ, hY, hX, 2.5f, w->row);
++    double z0 = (double)(box[0] + pz), y0 = (double)(box[2] + py), x0 = (double)(box[4] + px);
++    float *hx = w->half[7], *hy = w->half[8], *hz = w->half[9];
++    const float *hs = w->half[6];
++    for (int k = 0; k < hZ; k++) {
++        double cx, cy;
++        hx_centre_at(axis, axis_count, z0 + 2 * k + .5, &cx, &cy);
++        for (int j = 0; j < hY; j++) {
++            size_t at = k * hp + (size_t)j * hX;
++            float *row[6];
++            for (int q = 0; q < 6; q++)
++                row[q] = w->half[q] + at;
++            crest_axes(row, hx + at, hy + at, hz + at, hX, (float)(x0 + .5 - cx),
++                (float)(y0 + 2 * j + .5 - cy), w->row);
++        }
++    }
++    int c0 = za - pz, c1 = zb - pz, b0 = ya - py, b1 = yb - py, a0 = xa - px, a1 = xb - px;
++    /* A full row is cheap. Two extra rows and planes cover the trilinear
++     * samples on either side of every candidate in the tile. */
++    float *cr = w->full[2], *A = w->row, *B = w->row + tX + 8;
++    for (int z = c0 > 2 ? c0 - 2 : 0; z < tZ && z < c1 + 2; z++) {
++        float fz, fy;
++        int iz = crest_up(z, hZ, &fz), iz1 = iz + (iz + 1 < hZ);
++        for (int y = b0 > 2 ? b0 - 2 : 0; y < tY && y < b1 + 2; y++) {
++            int iy = crest_up(y, hY, &fy), iy1 = iy + (iy + 1 < hY);
++            const float *restrict p = hs + iz * hp + (size_t)iy * hX,
++                                  *restrict q = hs + iz * hp + (size_t)iy1 * hX,
++                                  *restrict r = hs + iz1 * hp + (size_t)iy * hX,
++                                  *restrict t = hs + iz1 * hp + (size_t)iy1 * hX;
++            float w0 = (1 - fz) * (1 - fy), w1 = (1 - fz) * fy, w2 = fz * (1 - fy), w3 = fz * fy;
++            for (int i = 0; i < hX; i++)
++                A[i] = w0 * p[i] + w1 * q[i] + w2 * r[i] + w3 * t[i];
++            B[0] = A[0];
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC ivdep
++#endif
++            for (int i = 0; i < hX - 1; i++) {
++                B[2 * i + 1] = .75f * A[i] + .25f * A[i + 1];
++                B[2 * i + 2] = .25f * A[i] + .75f * A[i + 1];
++            }
++            float fx;
++            int ix = crest_up(2 * hX - 1, hX, &fx);
++            B[2 * hX - 1] = hX > 1 ? (1 - fx) * A[ix] + fx * A[ix + 1] : A[0];
++            const float *restrict u = s + z * pl + (size_t)y * tX;
++            float *restrict o = cr + z * pl + (size_t)y * tX;
++            for (int x = 0; x < tX; x++)
++                o[x] = .72f * u[x] + .28f * B[x];
++        }
++    }
++    /* crest points of the tile's own voxels */
++    int64_t n = 0;
++    int kz0 = za / stride, ky0 = ya / stride, kx0 = xa / stride;
++    int kz1 = (zb - 1) / stride, ky1 = (yb - 1) / stride, kx1 = (xb - 1) / stride;
++    int NY = ky1 - ky0 + 1, NX = kx1 - kx0 + 1;
++    for (int z = c0; z < c1; z++) {
++        int gz = pz + z;
++        if (z <= 0 || z >= tZ - 1 || gz <= 0 || gz >= Z - 1)
++            continue;
++        double cx, cy;
++        hx_centre_at(axis, axis_count, z0 + z, &cx, &cy);
++        float fz, fy, fx;
++        int iz = crest_up(z, hZ, &fz), iz1 = iz + (iz + 1 < hZ);
++        for (int y = b0 > 1 ? b0 : 1; y < b1 && y < tY - 1; y++) {
++            int gy = py + y;
++            if (gy <= 0 || gy >= Y - 1)
++                continue;
++            int iy = crest_up(y, hY, &fy), iy1 = iy + (iy + 1 < hY);
++            size_t r00 = iz * hp + (size_t)iy * hX, r01 = iz * hp + (size_t)iy1 * hX;
++            size_t r10 = iz1 * hp + (size_t)iy * hX, r11 = iz1 * hp + (size_t)iy1 * hX;
++            const float *v = cr + z * pl + (size_t)y * tX;
++            float ry = (float)(y0 + y - cy), rx = (float)(x0 - cx);
++            for (int x = a0 > 1 ? a0 : 1; x < a1 && x < tX - 1; x++) {
++                float v0 = v[x];
++                if (v0 < job->s_min)
++                    continue;
++                int gx = px + x;
++                if (gx <= 0 || gx >= X - 1)
++                    continue;
++                int ix = crest_up(x, hX, &fx), ix1 = ix + (ix + 1 < hX);
++                size_t id[8] = {r00 + ix, r00 + ix1, r01 + ix, r01 + ix1,
++                    r10 + ix, r10 + ix1, r11 + ix, r11 + ix1};
++                float u0 = (1 - fz) * (1 - fy), u1 = (1 - fz) * fy;
++                float u2 = fz * (1 - fy), u3 = fz * fy, g = 1 - fx;
++                float wt[8] = {u0 * g, u0 * fx, u1 * g, u1 * fx, u2 * g, u2 * fx, u3 * g, u3 * fx};
++                float ax = hx[id[0]], ay = hy[id[0]], az = hz[id[0]], sx = 0, sy = 0, sz = 0;
++                for (int k = 0; k < 8; k++) {
++                    float kx = hx[id[k]], ky = hy[id[k]], kz = hz[id[k]];
++                    float t = kx * ax + ky * ay + kz * az < 0 ? -wt[k] : wt[k];
++                    sx += t * kx;
++                    sy += t * ky;
++                    sz += t * kz;
++                }
++                float l = 1.f / (sqrtf(sx * sx + sy * sy + sz * sz) + 1e-6f);
++                if (sx * (rx + x) + sy * ry < 0)
++                    l = -l;
++                sx *= l;
++                sy *= l;
++                sz *= l;
++                float vp = crest_tri(cr, tZ, tY, tX, z + sz, y + sy, x + sx);
++                if (v0 < vp)
++                    continue;
++                float vm = crest_tri(cr, tZ, tY, tX, z - sz, y - sy, x - sx);
++                if (v0 < vm || 2.f * v0 - vp - vm < job->curv_min)
++                    continue;
++                float den = vm - 2.f * v0 + vp, dl = fabsf(den) > 1e-6f ? .5f * (vm - vp) / den : 0;
++                dl = dl < -.5f ? -.5f : dl > .5f ? .5f : dl;
++                if (n == w->cap) {
++                    int64_t cap = w->cap ? w->cap * 2 : 1 << 20;
++                    CrestSample *p = realloc(w->pts, cap * sizeof(CrestSample));
++                    int32_t *c = realloc(w->cell, cap * sizeof(int32_t));
++                    int32_t *o = realloc(w->order, cap * sizeof(int32_t));
++                    if (p)
++                        w->pts = p;
++                    if (c)
++                        w->cell = c;
++                    if (o)
++                        w->order = o;
++                    if (!p || !c || !o)
++                        return -1;
++                    w->cap = cap;
++                }
++                CrestSample p = {gx + dl * sx, gy + dl * sy, gz + dl * sz, sx, sy, sz, v0};
++                w->pts[n] = p;
++                int cz = clampi((int)(p.z / stride), kz0, kz1) - kz0;
++                int cy = clampi((int)(p.y / stride), ky0, ky1) - ky0;
++                int cx = clampi((int)(p.x / stride), kx0, kx1) - kx0;
++                w->cell[n++] = (cz * NY + cy) * NX + cx;
++            }
++        }
++    }
++    return crest_bin(w, out, job, n, kz0, ky0, kx0, kz1, NY, NX);
++}
++
++static void crest_worker(void *arg, size_t worker) {
++    (void)worker;
++    CrestJob *job = arg;
++    CrestScratch w = {0};
++    for (;;) {
++        int64_t t = __atomic_fetch_add(&job->next, 1, __ATOMIC_RELAXED);
++        if (t >= job->tiles)
++            break;
++        if (crest_tile(&w, job->out + t, job, (int)t)) {
++            job->out[t].run = -1;
++            break;
++        }
++    }
++    for (int i = 0; i < 3; i++)
++        free(w.full[i]);
++    for (int i = 0; i < 10; i++)
++        free(w.half[i]);
++    free(w.htmp);
++    free(w.row);
++    free(w.pts);
++    free(w.cell);
++    free(w.order);
++    free(w.first);
++    free(w.dep);
++}
++
++static int hx_fast_crest(const uint8_t *su8, int Z, int Y, int X, const int64_t *box,
++    const HxAxisKnot *axis, int64_t axis_count, int tile_z, int tile_yx, int pad, int stride,
++    int GY, int GX, double s_min, double curv_min, double gap, int min_pts, Surfel **surfels,
++    int64_t *nsurf, int64_t *cap, int64_t *crest, int *run, int *skipped) {
++    if (Z < 1 || Y < 1 || X < 1)
++        return -1;
++    int nz = 1 + (Z - 1) / tile_z, ny = 1 + (Y - 1) / tile_yx, nx = 1 + (X - 1) / tile_yx;
++    int64_t tiles = (int64_t)nz * ny * nx;
++    if (tiles > INT32_MAX)
++        return -1;
++    int T = (int)tiles, bad = 0;
++    CrestTileResult *out = calloc(T, sizeof(*out));
++    if (!out)
++        return -1;
++    CrestJob job = {.su8 = su8,
++        .box = box,
++        .axis = axis,
++        .axis_count = axis_count,
++        .Z = Z, .Y = Y, .X = X,
++        .tile_z = tile_z, .tile_yx = tile_yx, .pad = pad,
++        .stride = stride, .GY = GY, .GX = GX, .min_pts = min_pts,
++        .s_min = (float)s_min, .curv_min = (float)curv_min, .gap = (float)gap,
++        .ny = ny, .nx = nx, .tiles = T, .out = out};
++    /* One padded default tile needs about 900 MiB before point storage.
++     * Bound scratch even when many cores are available for later stages. */
++    each_block(T < 8 ? T : 8, &job, crest_worker);
++    int64_t total = 0, points = 0;
++    int ran = 0;
++    /* Commit in input order only after all tiles succeed. On allocation
++     * failure the caller can still run the original loop unchanged. */
++    for (int t = 0; t < T; t++) {
++        if (out[t].run < 0)
++            bad = 1;
++        total += out[t].n;
++        points += out[t].crest;
++        ran += out[t].run;
++    }
++    if (!bad && total > *cap) {
++        Surfel *q = realloc(*surfels, total * sizeof(Surfel));
++        if (q) {
++            *surfels = q;
++            *cap = total;
++        } else
++            bad = 1;
++    }
++    for (int t = 0; t < T; t++) {
++        if (!bad && out[t].n) {
++            memcpy(*surfels + *nsurf, out[t].s, out[t].n * sizeof(Surfel));
++            *nsurf += out[t].n;
++        }
++        free(out[t].s);
++    }
++    free(out);
++    if (bad)
++        return -1;
++    *crest += points;
++    *run += ran;
++    *skipped += T - ran;
++    return 0;
++}
+diff --git a/unroll/trace.c b/unroll/trace.c
+--- a/unroll/trace.c
++++ b/unroll/trace.c
+@@ -443,6 +443,8 @@
+         out[2] = 0.0f;
+     }
+ }
++
++#include "trace_crest.h"
+ 
+ typedef struct {
+     int Z, Y, X;
+@@ -2907,7 +2909,18 @@
+         fprintf(stderr, "trace: requested crest device unavailable\n");
+         return 1;
+     }
+-    for (int za = 0; za < Z; za += tile_z) {
++    if (!surfels)
++        return 1;
++    int try_fast = !source && !cuda_crest && !getenv("HX_SLOW_CREST");
++    int fast_done = try_fast &&
++        hx_fast_crest(su8, Z, Y, X, box, axis, axis_count, tile_z, tile_yx, tile_pad, stride, GY,
++            GX, s_min, curv_min, min_layer_gap, min_cell_pts, &surfels, &nsurf, &surf_cap,
++            &total_crest, &tiles_run, &tiles_skipped) == 0;
++    if (try_fast && !fast_done)
++        fprintf(stderr, "trace: fast crest failed, retrying the original CPU loop\n");
++    if (timings && !source && !cuda_crest)
++        printf("trace: CPU crest %s\n", fast_done ? "fast" : "original");
++    for (int za = 0; !fast_done && za < Z; za += tile_z) {
+         int zb = za + tile_z < Z ? za + tile_z : Z;
+         int pz0 = za - tile_pad > 0 ? za - tile_pad : 0;
+         int pz1 = zb + tile_pad < Z ? zb + tile_pad : Z;

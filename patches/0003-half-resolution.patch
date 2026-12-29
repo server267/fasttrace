@@ -1,0 +1,473 @@
+diff --git a/unroll/trace.c b/unroll/trace.c
+--- a/unroll/trace.c
++++ b/unroll/trace.c
+@@ -87,6 +87,7 @@
+     void *map_base;
+     size_t map_size;
+     const void *data;
++    int fortran;
+     int ndim;
+     int64_t shape[6];
+     int itemsize;
+@@ -144,6 +145,8 @@
+         munmap(base, (size_t)st.st_size);
+         return -1;
+     }
++    const char *order = strstr(hdr, "'fortran_order'");
++    out->fortran = order && strstr(order, "True");
+     out->dtype = q1[2];
+     out->itemsize = atoi(q1 + 3);
+     char *p1 = strchr(spos + 7, '(');
+@@ -166,13 +169,18 @@
+         if (end == cur)
+             break;
+         out->shape[nd++] = (int64_t)v;
++        if (v < 0 || (v && total > SIZE_MAX / (size_t)v)) {
++            free(hdr);
++            munmap(base, (size_t)st.st_size);
++            return -1;
++        }
+         total *= (size_t)v;
+         cur = end;
+     }
+     out->ndim = nd;
+     free(hdr);
+-    size_t bytes = total * (size_t)out->itemsize;
+-    if (hdr_off + hlen + bytes > (size_t)st.st_size) {
++    if (out->itemsize <= 0 ||
++        total > ((size_t)st.st_size - hdr_off - hlen) / (size_t)out->itemsize) {
+         munmap(base, (size_t)st.st_size);
+         return -1;
+     }
+@@ -186,6 +194,102 @@
+     if (a->map_base)
+         munmap(a->map_base, a->map_size);
+     memset(a, 0, sizeof(*a));
++}
++
++/* Keep all geometry in working voxels until it crosses an I/O boundary.
++ * Box order is z,y,x. Offsets below follow the x,y,z order of Surfel. */
++typedef struct {
++    int factor;
++    double offset[3];
++} TraceScale;
++
++typedef struct {
++    NpyArray surface;
++    uint8_t *pooled;
++    HxAxisKnot *axis;
++} TraceInput;
++
++static double scan_coord(TraceScale s, int dim, double value) {
++    return value * s.factor + s.offset[dim];
++}
++
++static double work_coord(TraceScale s, int dim, double value) {
++    return (value - s.offset[dim]) / s.factor;
++}
++
++static void pool_plane(void *arg, size_t z) {
++    TraceInput *in = arg;
++    size_t ysize = in->surface.shape[1], xsize = in->surface.shape[2];
++    size_t plane = ysize * xsize;
++    const uint8_t *src = in->surface.data;
++    for (size_t y = 0; y < ysize / 2; y++) {
++        const uint8_t *a = src + 2 * (z * plane + y * xsize);
++        const uint8_t *b = a + xsize, *c = a + plane, *d = c + xsize;
++        uint8_t *out = in->pooled + (z * (ysize / 2) + y) * (xsize / 2);
++        for (size_t x = 0; x < xsize / 2; x++) {
++            size_t i = 2 * x;
++            int sum = a[i] + b[i] + c[i] + d[i] + a[i + 1] + b[i + 1] + c[i + 1] + d[i + 1];
++            out[x] = (uint8_t)((sum + 4) / 8);
++        }
++    }
++}
++
++static int half_surface(TraceInput *in, int64_t *box, int64_t axis_count, TraceScale *scale) {
++    NpyArray *surface = &in->surface;
++    size_t count = 1;
++    scale->factor = 2;
++    for (int d = 0; d < 3; d++) {
++        int64_t lo = box[2 * d], hi = box[2 * d + 1], n = surface->shape[d];
++        if (lo < 0 || hi < lo || hi - lo != n || n < 2 || n > INT32_MAX) {
++            fprintf(stderr, "trace: --half needs a matching box with at least two voxels per axis\n");
++            return -1;
++        }
++        /* Pair from the low corner, dropping an unpaired high voxel. For
++         * odd origins keep the extra voxel in the center offset. */
++        box[2 * d] = lo / 2;
++        box[2 * d + 1] = lo / 2 + n / 2;
++        scale->offset[2 - d] = (lo % 2) + 0.5;
++        count *= (size_t)(n / 2);
++    }
++    in->pooled = malloc(count);
++    if (!in->pooled) {
++        fprintf(stderr, "trace: cannot allocate pooled surface\n");
++        return -1;
++    }
++    each_block(surface->shape[0] / 2, in, pool_plane);
++    unmap_npy(surface);
++    surface->data = in->pooled;
++    for (int d = 0; d < 3; d++)
++        surface->shape[d] = box[2 * d + 1] - box[2 * d];
++    for (int64_t i = 0; i < axis_count; i++) {
++        HxAxisKnot *k = &in->axis[i];
++        k->z = work_coord(*scale, 2, k->z);
++        k->x = work_coord(*scale, 0, k->x);
++        k->y = work_coord(*scale, 1, k->y);
++    }
++    return 0;
++}
++
++/* The emitter still needs the working coordinates after --save-graph.
++ * Convert a batch at a time. Cell numbers, normals and angles are unitless. */
++static int write_surfels(FILE *file, const Surfel *surfels, int64_t count,
++    const int32_t *component, TraceScale scale) {
++    Surfel batch[256];
++    for (int64_t start = 0; start < count; start += 256) {
++        size_t n = count - start < 256 ? (size_t)(count - start) : 256;
++        for (size_t i = 0; i < n; i++) {
++            Surfel s = surfels[start + i];
++            s.patch = component[s.patch];
++            s.x = (float)scan_coord(scale, 0, s.x);
++            s.y = (float)scan_coord(scale, 1, s.y);
++            s.z = (float)scan_coord(scale, 2, s.z);
++            s.spacing *= scale.factor;
++            batch[i] = s;
++        }
++        if (fwrite(batch, sizeof(*batch), n, file) != n)
++            return -1;
++    }
++    return 0;
+ }
+ 
+ static int load_axis_json(const char *path, HxAxisKnot **knots_out, int64_t *count_out) {
+@@ -1609,6 +1713,7 @@
+     int Z, Y, X, curl, stride, min_nodes, arap_rounds, no_lock, fill_reach, fair_rounds;
+     int max_hole_cells, verbose;
+     double voxel_um;
++    TraceScale scale;
+     const uint8_t *su8;
+     const HxAxisKnot *axis;
+     int64_t axis_count;
+@@ -2094,9 +2199,9 @@
+             tx[j] = ty[j] = tz[j] = -1.0f;
+             tw[j] = NAN;
+         } else {
+-            tx[j] = (float)grid[j];
+-            ty[j] = (float)grid[gsize + j];
+-            tz[j] = (float)grid[2 * gsize + j];
++            tx[j] = (float)scan_coord(ec->scale, 0, grid[j]);
++            ty[j] = (float)scan_coord(ec->scale, 1, grid[gsize + j]);
++            tz[j] = (float)scan_coord(ec->scale, 2, grid[2 * gsize + j]);
+             if (tx[j] < bb_min[0])
+                 bb_min[0] = tx[j];
+             if (tx[j] > bb_max[0])
+@@ -2179,7 +2284,9 @@
+     json_object *meta = json_object_new_object();
+     json_object_object_add(meta, "sample", json_object_new_string(ec->sample));
+     json_object_object_add(meta, "scan", json_object_new_string(ec->scan));
+-    json_object_object_add(meta, "voxel_um", json_object_new_double(ec->voxel_um));
++    int scan_stride = ec->stride * ec->scale.factor;
++    double scan_um = ec->voxel_um / ec->scale.factor;
++    json_object_object_add(meta, "voxel_um", json_object_new_double(scan_um));
+     json_object_object_add(meta, "piece", json_object_new_int(ec->written_count));
+     json_object_object_add(meta, "winding", json_object_new_int(mean_w));
+     json_object_object_add(meta, "cells", json_object_new_int64(lock_cnt));
+@@ -2196,12 +2303,12 @@
+     json_object_object_add(meta, "format", json_object_new_string("tifxyz"));
+     json_object_object_add(meta, "type", json_object_new_string("seg"));
+     json_object_object_add(meta, "uuid", json_object_new_string(uuid));
+-    json_object_object_add(meta, "stride", json_object_new_double((double)ec->stride));
++    json_object_object_add(meta, "stride", json_object_new_double((double)scan_stride));
+     json_object_object_add(
+         meta, "locked_share", json_object_new_double((double)lock_cnt / (double)gsize));
+     json_object *sc = json_object_new_array_ext(2);
+-    json_object_array_add(sc, json_object_new_double(1.0 / ec->stride));
+-    json_object_array_add(sc, json_object_new_double(1.0 / ec->stride));
++    json_object_array_add(sc, json_object_new_double(1.0 / scan_stride));
++    json_object_array_add(sc, json_object_new_double(1.0 / scan_stride));
+     json_object_object_add(meta, "scale", sc);
+     json_object *bb = json_object_new_array_ext(2);
+     json_object *b0 = json_object_new_array_ext(3), *b1 = json_object_new_array_ext(3);
+@@ -2420,7 +2527,7 @@
+ static int anchor_terms(const char *dir, const Surfel *surfels, const int32_t *cell_first,
+     const float *patch_theta, const int64_t *box, int stride, int GZ, int GY, int GX, int curl,
+     int32_t npatches, double weight, PTerm **terms_ptr, int64_t *tcnt_ptr, int64_t *tcap_ptr,
+-    AnchorStats *stats) {
++    AnchorStats *stats, TraceScale scale) {
+     enum { BATCH = 65536 };
+     char path[4096];
+     snprintf(path, sizeof(path), "%s/surfels.bin", dir);
+@@ -2441,9 +2548,12 @@
+         }
+         done += (int64_t)n;
+         for (size_t i = 0; i < n; i++) {
+-            const Surfel *sa = &as[i];
++            Surfel *sa = &as[i];
+             if (ap[i] < 0 || sa->patch < 0)
+                 continue;
++            sa->x = (float)work_coord(scale, 0, sa->x);
++            sa->y = (float)work_coord(scale, 1, sa->y);
++            sa->z = (float)work_coord(scale, 2, sa->z);
+             double lx = sa->x - box[4], ly = sa->y - box[2], lz = sa->z - box[0];
+             if (lx < 0 || ly < 0 || lz < 0)
+                 continue;
+@@ -2451,7 +2561,8 @@
+             if (cz >= GZ || cy >= GY || cx >= GX)
+                 continue;
+             int32_t best = -1;
+-            float best_d2 = 1.0f;
++            /* Match within one scan voxel, including for mixed resolutions. */
++            float best_d2 = 1.0f / (scale.factor * scale.factor);
+             for (int dz = -1; dz <= 1; dz++)
+                 for (int dy = -1; dy <= 1; dy++)
+                     for (int dx = -1; dx <= 1; dx++) {
+@@ -2631,14 +2742,17 @@
+           "Scan\n"
+           "  --curl +1|-1             hand-set curl (default +1)\n"
+           "  --voxel UM               voxel size in micrometres (default 9.362)\n"
+-          "  --stride N               surfel grid in voxels (default 8)\n"
++          "  --half                   average 2x2x2 before tracing a mapped surface\n"
++          "                           box, axis, --voxel and outputs stay in scan units\n"
++          "  --stride N               grid in working voxels (default 8, or 4 with --half)\n"
++          "                           reaches below also use working voxels\n"
+           "Sheet tracing\n"
+           "  --smin X                 lowest surface value on a crest (default 0.14)\n"
+           "  --curvmin X              lowest crest curvature (default 0.006)\n"
+-          "  --bridge VOX             tangential gap-bridge reach in voxels (default 28)\n"
++          "  --bridge VOX             gap-bridge reach (default 28, or 14 with --half)\n"
+           "  --patch-r X              largest patch radius in strides (default 4)\n"
+-          "  --stitch VOX             first stitch reach (default 40)\n"
+-          "  --consolidate VOX        second stitch reach (default 84)\n"
++          "  --stitch VOX             first stitch reach (default 40, or 20 with --half)\n"
++          "  --consolidate VOX        second stitch reach (default 84, or 42 with --half)\n"
+           "  --min-nodes N            smallest piece in surfels (default 48)\n"
+           "Winding solve\n"
+           "  --anchor PATH            tie the unit to a saved unit graph, or to every overlapping "
+@@ -2682,7 +2796,7 @@
+     return 0;
+ }
+ 
+-int hx_trace_run(int argc, char **argv, const HxSurfaceSource *source) {
++static int trace_run(int argc, char **argv, const HxSurfaceSource *source, TraceInput *input) {
+     stage_count = 0;
+     g_skip_cost = .35;
+     const char *field_dir = NULL, *surface_path = NULL, *axis_path = NULL, *out_dir = NULL;
+@@ -2692,7 +2806,9 @@
+     const char *sample = "unknown", *scan = "unknown";
+     int64_t box[6] = {0, 0, 0, 0, 0, 0};
+     int have_box = 0, curl = 1, stride = 8, min_nodes = 48, arap_rounds = 0, no_lock = 0;
+-    int skip_emit = 0;
++    int skip_emit = 0, half = 0;
++    int have_stride = 0, have_bridge = 0, have_stitch = 0, have_consolidate = 0;
++    TraceScale scale = {.factor = 1};
+     int tile_z = 160, tile_yx = 480, tile_pad = 20, min_votes = 6, fill_reach = 5, fair_rounds = 20;
+     int max_hole_cells = 3600, verbose = 0;
+     double voxel_um = 9.362, s_min = 0.14, curv_min = 0.006, min_layer_gap = 2.2,
+@@ -2721,9 +2837,10 @@
+             tile_z = atoi(argv[++i]);
+         else if (!strcmp(argv[i], "--tile-yx") && i + 1 < argc)
+             tile_yx = atoi(argv[++i]);
+-        else if (!strcmp(argv[i], "--stride") && i + 1 < argc)
++        else if (!strcmp(argv[i], "--stride") && i + 1 < argc) {
+             stride = atoi(argv[++i]);
+-        else if (!strcmp(argv[i], "--voxel") && i + 1 < argc)
++            have_stride = 1;
++        } else if (!strcmp(argv[i], "--voxel") && i + 1 < argc)
+             voxel_um = atof(argv[++i]);
+         else if (!strcmp(argv[i], "--smin") && i + 1 < argc)
+             s_min = atof(argv[++i]);
+@@ -2731,13 +2848,16 @@
+             curv_min = atof(argv[++i]);
+         else if (!strcmp(argv[i], "--min-nodes") && i + 1 < argc)
+             min_nodes = atoi(argv[++i]);
+-        else if (!strcmp(argv[i], "--bridge") && i + 1 < argc)
++        else if (!strcmp(argv[i], "--bridge") && i + 1 < argc) {
+             bridge_reach = atof(argv[++i]);
+-        else if (!strcmp(argv[i], "--stitch") && i + 1 < argc)
++            have_bridge = 1;
++        } else if (!strcmp(argv[i], "--stitch") && i + 1 < argc) {
+             stitch_reach = atof(argv[++i]);
+-        else if (!strcmp(argv[i], "--consolidate") && i + 1 < argc)
++            have_stitch = 1;
++        } else if (!strcmp(argv[i], "--consolidate") && i + 1 < argc) {
+             consolidate_reach = atof(argv[++i]);
+-        else if (!strcmp(argv[i], "--fill-reach") && i + 1 < argc)
++            have_consolidate = 1;
++        } else if (!strcmp(argv[i], "--fill-reach") && i + 1 < argc)
+             fill_reach = atoi(argv[++i]);
+         else if (!strcmp(argv[i], "--fair") && i + 1 < argc)
+             fair_rounds = atoi(argv[++i]);
+@@ -2755,6 +2875,8 @@
+             g_skip_cost = atof(argv[++i]);
+         else if (!strcmp(argv[i], "--patch-r") && i + 1 < argc)
+             max_patch_mul = atof(argv[++i]);
++        else if (!strcmp(argv[i], "--half"))
++            half = 1;
+         else if (!strcmp(argv[i], "--no-lock"))
+             no_lock = 1;
+         else if (!strcmp(argv[i], "--skip-emit"))
+@@ -2786,6 +2908,23 @@
+             return usage();
+         }
+     }
++    int64_t scan_z0 = box[0], scan_z1 = box[1];
++    if (half) {
++        if (source) {
++            fprintf(stderr, "trace: --half requires a mapped --surface or --field\n");
++            return 2;
++        }
++        /* Explicit grid and reach options are already in working voxels. */
++        if (!have_stride)
++            stride /= 2;
++        if (!have_bridge)
++            bridge_reach /= 2;
++        if (!have_stitch)
++            stitch_reach /= 2;
++        if (!have_consolidate)
++            consolidate_reach /= 2;
++        voxel_um *= 2;
++    }
+     if (stride <= 0 || tile_z < stride || tile_yx < stride || tile_z > 512 || tile_yx > 1024)
+         return usage();
+     if (source &&
+@@ -2801,42 +2940,51 @@
+     (void)device_patches;
+     if (draw_jobs < 1)
+         draw_jobs = 1;
+-    HxAxisKnot *axis = NULL;
+     int64_t axis_count = 0;
+-    if (load_axis_json(axis_path, &axis, &axis_count)) {
++    if (load_axis_json(axis_path, &input->axis, &axis_count)) {
+         fprintf(stderr, "trace: cannot load axis %s\n", axis_path);
+         return 1;
+     }
+     char pathbuf[4096];
+-    NpyArray surf_npy = {0};
++    HxAxisKnot *axis = input->axis;
++    NpyArray *surf_npy = &input->surface;
+     if (source) {
+-        surf_npy.ndim = 3;
+-        surf_npy.itemsize = 1;
++        surf_npy->ndim = 3;
++        surf_npy->itemsize = 1;
+         for (int d = 0; d < 3; d++) {
+             int64_t size = box[2 * d + 1] - box[2 * d];
+             if (size <= 0 || size > INT32_MAX)
+                 return 1;
+-            surf_npy.shape[d] = size;
++            surf_npy->shape[d] = size;
+         }
+     } else if (surface_path) {
+-        if (map_npy(surface_path, &surf_npy)) {
++        if (map_npy(surface_path, surf_npy)) {
+             fprintf(stderr, "trace: cannot map %s\n", surface_path);
+             return 1;
+         }
+     } else {
+         snprintf(pathbuf, sizeof(pathbuf), "%s/surface.npy", field_dir);
+-        if (map_npy(pathbuf, &surf_npy)) {
++        if (map_npy(pathbuf, surf_npy)) {
+             fprintf(stderr, "trace: cannot map %s\n", pathbuf);
+             return 1;
+         }
+     }
+-    if (surf_npy.ndim != 3 || surf_npy.itemsize != 1) {
++    if (surf_npy->ndim != 3 || surf_npy->itemsize != 1) {
+         fprintf(stderr, "trace: expected 3D uint8 surface.npy\n");
+         return 1;
+     }
+-    int Z = (int)surf_npy.shape[0], Y = (int)surf_npy.shape[1], X = (int)surf_npy.shape[2];
++    if (half) {
++        if (surf_npy->dtype != 'u' || surf_npy->fortran) {
++            fprintf(stderr, "trace: --half expects a C-order uint8 array\n");
++            return 1;
++        }
++        if (half_surface(input, box, axis_count, &scale))
++            return 1;
++        stage_done("pool");
++    }
++    int Z = (int)surf_npy->shape[0], Y = (int)surf_npy->shape[1], X = (int)surf_npy->shape[2];
+     size_t vox = (size_t)Z * Y * X;
+-    const uint8_t *su8 = surf_npy.data;
++    const uint8_t *su8 = surf_npy->data;
+     printf("trace v6: mapped %dx%dx%d (%.1fM vox) (%.2fs)\n", Z, Y, X, vox / 1e6, clock_sec() - t0);
+     fflush(stdout);
+ 
+@@ -3564,20 +3712,20 @@
+             access(pathbuf, R_OK) == 0 ? -1 : scandir(anchor_dir, &entries, NULL, name_order);
+         if (count < 0) {
+             failed = anchor_terms(anchor_dir, surfels, cell_first, patch_theta, box, stride, GZ, GY,
+-                GX, curl, npatches, anchor_weight, &terms, &tcnt, &tcap, &anchor);
++                GX, curl, npatches, anchor_weight, &terms, &tcnt, &tcap, &anchor, scale);
+         } else {
+             for (int k = 0; k < count && !failed; k++) {
+                 const char *entry = entries[k]->d_name;
+                 long long uz0, uz1;
+-                if (sscanf(entry, "unit_z%lld_%lld", &uz0, &uz1) != 2 || uz1 <= box[0] ||
+-                    uz0 >= box[1] || (uz0 == box[0] && uz1 == box[1]))
++                if (sscanf(entry, "unit_z%lld_%lld", &uz0, &uz1) != 2 || uz1 <= scan_z0 ||
++                    uz0 >= scan_z1 || (uz0 == scan_z0 && uz1 == scan_z1))
+                     continue;
+                 snprintf(pathbuf, sizeof(pathbuf), "%s/%s/surfels.bin", anchor_dir, entry);
+                 if (access(pathbuf, R_OK))
+                     continue;
+                 snprintf(pathbuf, sizeof(pathbuf), "%s/%s", anchor_dir, entry);
+                 failed = anchor_terms(pathbuf, surfels, cell_first, patch_theta, box, stride, GZ,
+-                    GY, GX, curl, npatches, anchor_weight, &terms, &tcnt, &tcap, &anchor);
++                    GY, GX, curl, npatches, anchor_weight, &terms, &tcnt, &tcap, &anchor, scale);
+             }
+             for (int k = 0; k < count; k++)
+                 free(entries[k]);
+@@ -4105,11 +4253,9 @@
+         if (!sf)
+             return 1;
+         {
+-            for (int64_t i = 0; i < nsurf; i++)
+-                surfels[i].patch = patch_wcomp[surfels[i].patch];
+             int64_t hdr[2] = {nsurf, (int64_t)kept_pieces};
+             int ok = fwrite(hdr, sizeof(int64_t), 2, sf) == 2 &&
+-                fwrite(surfels, sizeof(Surfel), (size_t)nsurf, sf) == (size_t)nsurf &&
++                !write_surfels(sf, surfels, nsurf, patch_wcomp, scale) &&
+                 fwrite(surfel_piece, sizeof(int32_t), (size_t)nsurf, sf) == (size_t)nsurf;
+             if (fclose(sf) || !ok || rename(temporary, pathbuf)) {
+                 unlink(temporary);
+@@ -4160,6 +4306,7 @@
+         .max_hole_cells = max_hole_cells,
+         .verbose = verbose,
+         .voxel_um = voxel_um,
++        .scale = scale,
+         .su8 = su8,
+         .axis = axis,
+         .axis_count = axis_count,
+@@ -4197,8 +4344,8 @@
+     json_object *record = json_object_new_object();
+     json_object_object_add(record, "sample", json_object_new_string(sample));
+     json_object_object_add(record, "volume", json_object_new_string(scan));
+-    json_object_object_add(record, "voxel_um", json_object_new_double(voxel_um));
+-    json_object_object_add(record, "stride", json_object_new_int(stride));
++    json_object_object_add(record, "voxel_um", json_object_new_double(voxel_um / scale.factor));
++    json_object_object_add(record, "stride", json_object_new_int(stride * scale.factor));
+     json_object_object_add(record, "chirality", json_object_new_int(curl));
+     json_object_object_add(record, "surfels", json_object_new_int64(nsurf));
+     json_object_object_add(record, "patches", json_object_new_int(npatches));
+@@ -4257,9 +4404,16 @@
+     free(flat_v);
+     free(snodes);
+     free(surfels);
+-    unmap_npy(&surf_npy);
+-    free(axis);
+     return 0;
+ }
+ 
++int hx_trace_run(int argc, char **argv, const HxSurfaceSource *source) {
++    TraceInput input = {0};
++    int status = trace_run(argc, argv, source, &input);
++    unmap_npy(&input.surface);
++    free(input.pooled);
++    free(input.axis);
++    return status;
++}
++
+ int main(int argc, char **argv) { return hx_trace_run(argc, argv, NULL); }

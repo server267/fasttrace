@@ -1,0 +1,9 @@
+# Local tracer smoke tests and benchmarks. For the reader see survey/requirements.txt.
+numpy
+scipy
+tifffile
+zarr
+opencv-python-headless
+# six_boxes.py uses the survey chunk reader for catalogue access.
+requests
+numcodecs
